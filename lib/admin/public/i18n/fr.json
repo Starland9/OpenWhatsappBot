@@ -790,6 +790,7 @@
   "broadcasts.error_interrupted": "Le bot s'est arrêté pendant l'envoi",
   "broadcasts.error_not_found": "La discussion n'existe plus",
   "broadcasts.error_timeout": "WhatsApp n'a pas répondu à temps",
+  "broadcasts.error_whatsapp_rejected": "WhatsApp a rejeté le message après son envoi",
   "broadcasts.failed_summary": "{failed} destinataires en échec ; {selectable} peuvent être servis de nouveau par une nouvelle diffusion, {unsure} ont peut-être déjà reçu le message.",
   "broadcasts.failed_summary_one": "{failed} destinataire en échec ; {selectable} peut être servi de nouveau par une nouvelle diffusion, {unsure} a peut-être déjà reçu le message.",
   "broadcasts.failed_unselectable": "{count} ne sont plus des destinataires valides.",

@@ -1458,3 +1458,164 @@ describe("reads, events and lifecycle", () => {
     assert.ok(!/require\([^)]*admin/.test(recurrenceSource));
   });
 });
+
+// ---------------------------------------------------------------------------
+// Negative acks: WhatsApp refuses a message AFTER `sendMessage` resolved (error 463 on a first contact...)
+// ---------------------------------------------------------------------------
+
+describe("negative acks of the server", () => {
+  /** The `messages.update` entry Baileys emits for an error ack (`WAMessageStatus.ERROR` is 0) */
+  const nack = (target, code = "463") => ({
+    key: { remoteJid: target.chatJid, fromMe: true, id: target.messageId },
+    update: { status: 0, messageStubParameters: [code] },
+  });
+
+  /** A one-shot broadcast driven until every target is sent */
+  async function sentRun(count) {
+    const targets = await chats(count);
+    const { engine, sock, client } = newEngine();
+    const { runId } = await engine.createOnce({ text: "x", targets, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: count + 1, stepMs: 2000 });
+    return { engine, sock, client, runId, targets };
+  }
+
+  test("a refused target becomes failed / whatsapp_rejected, not 'may have been delivered'; a run with nothing left sent is failed", async () => {
+    const { engine, sock, runId } = await sentRun(1);
+    assert.equal((await runRow(runId)).status, "completed");
+    const [target] = await targetsOf(runId);
+    assert.equal(target.status, "sent");
+
+    assert.equal(await engine.handleReceipts([nack(target)]), 1);
+
+    const { run, targets } = await engine.report(runId);
+    assert.deepEqual(
+      targets.map((t) => [t.status, t.errorCode, t.mayHaveBeenDelivered]),
+      [["failed", "whatsapp_rejected", false]],
+    );
+    assert.equal(run.status, "failed");
+    assert.equal(run.sent, 0);
+    assert.equal(run.failed, 1);
+
+    // a refusal is never a reason to send again
+    await drive(engine, { steps: 3, stepMs: 2000 });
+    assert.equal(sock.sent.length, 1);
+  });
+
+  test("one refusal among several sends: that target fails, the others stay sent and the run stays completed", async () => {
+    const { engine, runId } = await sentRun(3);
+    const rows = await targetsOf(runId);
+    assert.equal(await engine.handleReceipts([nack(rows[1])]), 1);
+
+    const { run, targets } = await engine.report(runId);
+    assert.deepEqual(targets.map((t) => t.status), ["sent", "failed", "sent"]);
+    assert.equal(targets[1].errorCode, "whatsapp_rejected");
+    assert.equal(run.status, "completed");
+    assert.equal(run.sent, 2);
+    assert.equal(run.failed, 1);
+  });
+
+  test("a refusal received while the run is still going is counted when it closes", async () => {
+    const targets = await chats(3);
+    const { engine } = newEngine();
+    const { runId } = await engine.createOnce({ text: "x", targets, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: 1, stepMs: 2000 });
+    const [first] = (await targetsOf(runId)).filter((t) => t.status === "sent");
+    assert.ok(first);
+    await engine.handleReceipts([nack(first)]);
+    assert.equal((await runRow(runId)).status, "running");
+
+    await drive(engine, { steps: 4, stepMs: 2000 });
+    const { run } = await engine.report(runId);
+    assert.equal(run.status, "completed");
+    assert.equal(run.sent, 2);
+    assert.equal(run.failed, 1);
+  });
+
+  test("an ack that arrives before the target is settled still fails it", async () => {
+    const targets = await chats(1);
+    const { engine, sock } = newEngine();
+    const original = sock.sendMessage;
+    sock.sendMessage = async (jid, content, options) => {
+      const result = await original(jid, content, options);
+      // the server's refusal overtakes the write that records the send
+      assert.equal(await engine.handleReceipts([{ key: { remoteJid: jid, fromMe: true, id: result.key.id }, update: { status: 0, messageStubParameters: ["463"] } }]), 0);
+      return result;
+    };
+    const { runId } = await engine.createOnce({ text: "x", targets, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: 2, stepMs: 2000 });
+
+    assert.deepEqual(Object.values(await statusOf(runId)), ["failed/whatsapp_rejected"]);
+    assert.equal((await runRow(runId)).status, "failed");
+  });
+
+  test("anything that is not an error ack of one of its own messages is ignored", async () => {
+    const { engine, runId } = await sentRun(1);
+    const [target] = await targetsOf(runId);
+    const ignored = [
+      { key: { remoteJid: target.chatJid, fromMe: true, id: target.messageId }, update: { status: 3 } }, // delivered
+      { key: { remoteJid: target.chatJid, fromMe: true, id: target.messageId }, update: { status: 4 } }, // read
+      { key: { remoteJid: target.chatJid, fromMe: true, id: target.messageId }, update: {} },
+      { key: { remoteJid: target.chatJid, fromMe: false, id: target.messageId }, update: { status: 0 } }, // not ours
+      { key: { remoteJid: target.chatJid, fromMe: true, id: "UNKNOWN-ID" }, update: { status: 0 } }, // another sender (the API, a reply)
+      { key: { remoteJid: target.chatJid, fromMe: true }, update: { status: 0 } },
+      { update: { status: 0 } },
+      null,
+      undefined,
+    ];
+    assert.equal(await engine.handleReceipts(ignored), 0);
+    assert.equal(await engine.handleReceipts(null), 0);
+    assert.equal(await engine.handleReceipts("nope"), 0);
+    assert.deepEqual(Object.values(await statusOf(runId)), ["sent"]);
+    assert.equal((await runRow(runId)).status, "completed");
+  });
+
+  test("a refusal is applied once: the same ack twice changes nothing more", async () => {
+    const { engine, runId } = await sentRun(2);
+    const rows = await targetsOf(runId);
+    assert.equal(await engine.handleReceipts([nack(rows[0])]), 1);
+    assert.equal(await engine.handleReceipts([nack(rows[0])]), 0);
+    const { run } = await engine.report(runId);
+    assert.equal(run.failed, 1);
+    assert.equal(run.sent, 1);
+  });
+
+  test("the code of the refusal is never stored: only the stable `whatsapp_rejected`", async () => {
+    const { engine, runId } = await sentRun(1);
+    const [target] = await targetsOf(runId);
+    await engine.handleReceipts([nack(target, "479 <script>")]);
+    const [after] = await targetsOf(runId);
+    assert.equal(after.errorCode, "whatsapp_rejected");
+  });
+
+  test("the client's `messages.update` feeds the engine; stop and restart leave exactly one listener", async () => {
+    const { engine, client, runId } = await sentRun(1);
+    assert.equal(client.listenerCount("messages.update"), 1);
+    engine.start(client); // idempotent
+    assert.equal(client.listenerCount("messages.update"), 1);
+
+    const [target] = await targetsOf(runId);
+    client.emit("messages.update", [nack(target)]);
+    assert.ok(await fakes.waitFor(async () => (await targetsOf(runId))[0].status === "failed"));
+
+    const other = fakes.fakeClient();
+    engine.start(other); // a new client replaces the old one
+    assert.equal(client.listenerCount("messages.update"), 0);
+    assert.equal(other.listenerCount("messages.update"), 1);
+
+    engine.stop();
+    assert.equal(other.listenerCount("messages.update"), 0);
+  });
+
+  test("subscribers are told: a `target` event carries the new counters", async () => {
+    const { engine, runId } = await sentRun(1);
+    const events = [];
+    engine.subscribe((event) => events.push(event));
+    const [target] = await targetsOf(runId);
+    await engine.handleReceipts([nack(target)]);
+    const event = events.find((e) => e.type === "target" && e.runId === runId);
+    assert.ok(event);
+    assert.equal(event.status, "failed");
+    assert.equal(event.sent, 0);
+    assert.equal(event.failed, 1);
+  });
+});

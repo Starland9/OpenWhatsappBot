@@ -321,7 +321,7 @@ Per-status counts (sent, failed, cancelled) are computed with `GROUP BY status` 
 | `leaseUntil` | DATE | null | claim time + 60 s; an expired lease means the process died mid-send |
 | `sentAt` | DATE | null | also the source of the global pacing clock (`max(sentAt)` read once at start) |
 | `messageId` | STRING(64) | null | WhatsApp id on success |
-| `errorCode` | STRING(40) | null | a code, never raw error text: `forbidden`, `not_found`, `timeout`, `connection_closed`, `error`, `interrupted`. `timeout`, `connection_closed` and `interrupted` are flagged "may have been delivered" |
+| `errorCode` | STRING(40) | null | a code, never raw error text: `forbidden`, `not_found`, `timeout`, `connection_closed`, `error`, `interrupted`, `whatsapp_rejected`. `timeout`, `connection_closed` and `interrupted` are flagged "may have been delivered"; `whatsapp_rejected` (the error ack WhatsApp sends after the relay) turns a `sent` target into `failed` and is not |
 | `createdAt` / `updatedAt` | timestamps | | |
 
 **Indexes**: **UNIQUE `(runId, chatJid)`** (a second materialization of the same run is harmless); `(runId, status, position)`; `sentAt`.

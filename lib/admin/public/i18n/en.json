@@ -790,6 +790,7 @@
   "broadcasts.error_interrupted": "The bot stopped during the send",
   "broadcasts.error_not_found": "The chat no longer exists",
   "broadcasts.error_timeout": "No answer from WhatsApp in time",
+  "broadcasts.error_whatsapp_rejected": "WhatsApp rejected the message after it was sent",
   "broadcasts.failed_summary": "{failed} destinations failed; {selectable} of them can be served again by a new broadcast, {unsure} may already have received the message.",
   "broadcasts.failed_summary_one": "{failed} destination failed; {selectable} of them can be served again by a new broadcast, {unsure} may already have received the message.",
   "broadcasts.failed_unselectable": "{count} are no longer valid destinations.",

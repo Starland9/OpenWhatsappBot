@@ -397,7 +397,7 @@ test("ruleText, labelOf and the query builders", async () => {
   assert.equal(isoToLocal("nope"), "");
 });
 
-test("the view files load and keep the contract: meta, default export, no free-text number field", async () => {
+test("the view files load and keep the contract: meta, default export, numbers only through CHAT-4", async () => {
   const mod = await load("broadcasts.mjs");
   assert.deepEqual(mod.meta, { area: "broadcasts", titleKey: "broadcasts.title", icon: "broadcasts" });
   assert.equal(typeof mod.default, "function");
@@ -405,9 +405,76 @@ test("the view files load and keep the contract: meta, default export, no free-t
     const imported = await load(file);
     assert.ok(Object.keys(imported).length > 0, file);
   }
-  // the picker is fed by CHAT-1 only; nothing in the view takes a typed number as a destination
+  // the list comes from CHAT-1; a typed number goes through CHAT-4, which checks it on WhatsApp first
   const picker = fs.readFileSync(path.join(VIEWS, "broadcasts-picker.mjs"), "utf8");
   assert.match(picker, /\/admin\/api\/chats/);
-  assert.ok(!/type=["']tel["']/.test(picker));
-  assert.ok(!/addByNumber|typedNumber|manualNumber/i.test(picker));
+  assert.match(picker, /\/admin\/api\/chats\/resolve/);
+  assert.match(picker, /type="tel"/);
+});
+
+test("parseNumbersInput and numberRefusalKey (CHAT-4, picker helpers)", async () => {
+  const { parseNumbersInput, numberRefusalKey, MAX_TARGETS } = await load("broadcasts-logic.mjs");
+  assert.deepEqual(parseNumbersInput("+237 6 00 00 00 05, +33 6 12 34 56 78;\n\n237600000005"), [
+    "+237 6 00 00 00 05",
+    "+33 6 12 34 56 78",
+    "237600000005",
+  ]);
+  assert.deepEqual(parseNumbersInput("1, 1 ,2"), ["1", "2"], "trimmed and de-duplicated");
+  assert.deepEqual(parseNumbersInput("   "), []);
+  assert.deepEqual(parseNumbersInput(undefined), []);
+  const many = Array.from({ length: MAX_TARGETS + 5 }, (_, i) => String(i)).join(",");
+  assert.equal(parseNumbersInput(many).length, MAX_TARGETS);
+
+  assert.equal(numberRefusalKey("invalid_format"), "broadcasts.number_refused_invalid_format");
+  assert.equal(numberRefusalKey("chat_disabled"), "broadcasts.number_refused_chat_disabled");
+  assert.equal(numberRefusalKey("something_new"), "broadcasts.number_refused_unknown");
+});
+
+test("the picker resolves a typed number through CHAT-4 and reports the refused ones", async () => {
+  const { createDom, importPublic } = require("./helpers/fakeDom");
+  const dom = await createDom();
+  try {
+    const i18n = await importPublic("js/i18n.mjs");
+    for (const lang of ["en", "fr"]) {
+      i18n.setCatalog(lang, JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", "lib", "admin", "public", "i18n", `${lang}.json`), "utf8")));
+    }
+    await i18n.setLanguage("en", { remember: false });
+    const { html } = await importPublic("js/components/html.mjs");
+    const { DestinationPicker } = await importPublic("js/views/broadcasts-picker.mjs");
+
+    const requests = [];
+    const answer = (status, body) => ({ ok: status < 400, status, headers: { get: () => null }, text: async () => JSON.stringify(body) });
+    globalThis.fetch = async (url, init) => {
+      const [route] = url.split("?");
+      requests.push({ key: `${init.method} ${route}`, body: init.body ? JSON.parse(init.body) : undefined });
+      if (init.method === "GET") return answer(200, { items: [], page: 1, pageSize: 50, total: 0 });
+      return answer(200, {
+        items: [{ index: 0, jid: "237650000012@s.whatsapp.net", kind: "private", pnJid: "237650000012@s.whatsapp.net", name: null }],
+        refused: [{ index: 1, code: "not_found" }],
+      });
+    };
+
+    let selection = [];
+    const root = dom.mount(html`<${DestinationPicker} selection=${selection} onChange=${(next) => {
+      selection = next;
+    }} error=${null} />`);
+    await dom.settle(10);
+
+    const input = dom.find(root, (el) => el.localName === "input" && el.getAttribute("type") === "tel")[0];
+    assert.ok(input, "the phone-number field");
+    await dom.type(input, "+237 6 50 00 00 12, +237 6 50 00 00 13");
+    await dom.settle(2);
+    dom.click(dom.byText(root, "Add the number", "button")[0]);
+    await dom.settle(10);
+
+    const post = requests.find((request) => request.key === "POST /admin/api/chats/resolve");
+    assert.deepEqual(post.body, { numbers: ["+237 6 50 00 00 12", "+237 6 50 00 00 13"] });
+    assert.deepEqual(selection.map((item) => item.jid), ["237650000012@s.whatsapp.net"]);
+    const text = dom.text(root);
+    assert.ok(text.includes("1 number added"), text);
+    assert.ok(text.includes("+237 6 50 00 00 13: not on WhatsApp"), "the refused entry and its reason");
+  } finally {
+    dom.restore();
+    delete globalThis.fetch;
+  }
 });

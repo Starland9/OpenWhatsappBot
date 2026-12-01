@@ -193,7 +193,7 @@ Coverage: Auto `admin-stores.test.js` (20 concurrent `give` + 20 panel adds end 
 
 *Setup*: two test groups and a private chat that has written to the bot; a spacing long enough to watch (Settings > Limits, `BROADCAST_DELAY_MS`, 2-600 s).
 
-1. **Broadcasts > New**: text plus an image; the destination picker offers only known groups and chats, with no free-text number field. Preview, confirm (the dialog states the destination count), send. Watch live progress; messages are at least the configured spacing apart; each destination receives it once.
+1. **Broadcasts > New**: text plus an image; the destination picker offers the known groups and chats and a phone-number field that resolves the number through WhatsApp (`CHAT-4`) before adding it. Check that an unknown number and the bot's own number are refused, then add a number that never wrote to the bot. Preview, confirm (the dialog states the destination count), send. Watch live progress; messages are at least the configured spacing apart; each destination receives it once.
 2. Cancel a run while it is going: no further destination receives it; the report lists served, failed and cancelled.
 3. Restart the bot (panel Restart, then also `kill -9` the process and start it again) during a run: it resumes with the remaining destinations and nobody receives it twice.
 4. Schedule one for two minutes ahead; restart the bot before it is due: it still goes out.

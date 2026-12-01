@@ -197,9 +197,10 @@ describe("route table", () => {
     ["GET", "/admin/api/chats"],
     ["GET", "/admin/api/chats/disabled"],
     ["DELETE", "/admin/api/chats/disabled/:jid"],
+    ["POST", "/admin/api/chats/resolve"],
   ];
 
-  test("the 22 routes declare a session and a CSRF token on every unsafe method; none touches the database-optional path", async () => {
+  test("the 23 routes declare a session and a CSRF token on every unsafe method; none touches the database-optional path", async () => {
     await boot();
     const table = t.admin.routes();
     for (const [method, path] of SESSION_ROUTES) {
@@ -1356,10 +1357,10 @@ describe("GRD-2", () => {
 });
 
 // ---------------------------------------------------------------------------
-// CHAT-1..3
+// CHAT-1..4
 // ---------------------------------------------------------------------------
 
-describe("CHAT-1..3", () => {
+describe("CHAT-1..4", () => {
   const P = (n) => `2376000${String(n).padStart(5, "0")}@s.whatsapp.net`;
 
   async function seedChats() {
@@ -1447,6 +1448,88 @@ describe("CHAT-1..3", () => {
       assert.equal((await http.api("DELETE", `/admin/api/chats/disabled/${bad}`)).status, 404, bad);
     }
     assert.deepEqual(await auditRows(), []);
+  });
+
+  test("CHAT-4: a typed number is checked on WhatsApp, written to KnownChat and becomes a valid destination", async () => {
+    const sock = makeSocket();
+    sock.onWhatsApp = async (...jids) => jids.flat().map((jid) => ({ jid, exists: jid !== P(8) }));
+    const { http } = await boot({}, { sock });
+    const at = new Date(Date.UTC(2026, 0, 1));
+    await db.KnownChat.create({ jid: "99000000007@lid", kind: "private", pnJid: P(7), firstSeenAt: at, lastSeenAt: at });
+    await db.BannedChat.bulkCreate([{ jid: P(6), bannedBy: null }, { jid: "99000000007@lid", bannedBy: null }]);
+
+    const answer = await http.api("POST", "/admin/api/chats/resolve", {
+      numbers: ["+237 6 00 00 00 05", "123", P(8), "237600000009", "237600000005", P(6), P(7)],
+    });
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.json.items, [{ index: 0, jid: P(5), kind: "private", pnJid: P(5), name: null }]);
+    assert.deepEqual(answer.json.refused, [
+      { index: 1, code: "invalid_format" },
+      { index: 2, code: "not_found" },
+      { index: 3, code: "own_number" },
+      { index: 4, code: "duplicate" },
+      { index: 5, code: "chat_disabled" },
+      { index: 6, code: "chat_disabled" },
+    ]);
+
+    const row = await db.KnownChat.findByPk(P(5), { raw: true });
+    assert.deepEqual([row.kind, row.pnJid, row.leftAt], ["private", P(5), null]);
+    assert.deepEqual(await require("../lib/utils/knownChats").assertDestinations([P(5)]), [P(5)], "BC-3 accepts it");
+    assert.ok((await http.get("/admin/api/chats?selectable=1")).json.items.some((item) => item.jid === P(5)), "CHAT-1 lists it");
+    assert.equal(await db.KnownChat.count({ where: { pnJid: P(6) } }), 0, "a disabled chat is never written");
+    assert.deepEqual((await auditRows()).map((r) => [r.action, r.target, r.detail]), [["chat.add", "numbers", '{"added":1,"refused":6}']]);
+  });
+
+  test("CHAT-4: a LID answer keeps the typed number as pnJid, one row per person", async () => {
+    const sock = makeSocket();
+    sock.onWhatsApp = async () => [{ jid: "99000000010@lid", exists: true }];
+    const { http } = await boot({}, { sock });
+
+    const first = await http.api("POST", "/admin/api/chats/resolve", { numbers: ["237600000010"] });
+    assert.deepEqual(first.json.items, [{ index: 0, jid: "99000000010@lid", kind: "private", pnJid: P(10), name: null }]);
+    const row = await db.KnownChat.findByPk("99000000010@lid", { raw: true });
+    assert.equal(row.pnJid, P(10));
+    assert.deepEqual(await require("../lib/utils/knownChats").assertDestinations(["99000000010@lid"]), ["99000000010@lid"]);
+
+    await http.api("POST", "/admin/api/chats/resolve", { numbers: ["+237600000010"] });
+    assert.equal(await db.KnownChat.count({ where: { pnJid: P(10) } }), 1, "the existing row is kept");
+  });
+
+  test("CHAT-4: a phone number WhatsApp normalizes is stored under the JID WhatsApp answers", async () => {
+    const sock = makeSocket();
+    sock.onWhatsApp = async () => [{ jid: "237600000099@s.whatsapp.net", exists: true }];
+    const { http } = await boot({}, { sock });
+
+    const answer = await http.api("POST", "/admin/api/chats/resolve", { numbers: ["237600000012"] });
+    assert.equal(answer.status, 200, answer.text);
+    assert.deepEqual(answer.json.items, [{ index: 0, jid: "237600000099@s.whatsapp.net", kind: "private", pnJid: "237600000099@s.whatsapp.net", name: null }]);
+    assert.deepEqual(answer.json.refused, []);
+  });
+
+  test("CHAT-4: a WHATSAPP failure, a disconnected bot and the strict body", async () => {
+    const sock = makeSocket();
+    sock.onWhatsApp = async () => {
+      throw new Error("boom");
+    };
+    const { http, client } = await boot({}, { sock });
+    const body = { numbers: ["237600000011"] };
+
+    const boom = await http.api("POST", "/admin/api/chats/resolve", body);
+    assert.equal(boom.status, 502);
+    assert.equal(code(boom), "whatsapp_error");
+    assert.equal(await db.KnownChat.count(), 0);
+
+    sock.onWhatsApp = async (...jids) => jids.flat().map((jid) => ({ jid, exists: true }));
+    client.setReady(false);
+    assert.equal(code(await http.api("POST", "/admin/api/chats/resolve", body)), "not_connected");
+    client.setReady(true);
+
+    assert.equal(fieldsOf(await http.api("POST", "/admin/api/chats/resolve", {})).numbers.code, "required");
+    assert.equal(fieldsOf(await http.api("POST", "/admin/api/chats/resolve", { numbers: [] })).numbers.code, "too_short");
+    const tooMany = Array.from({ length: 201 }, (_, i) => `2376${String(i).padStart(8, "0")}`);
+    assert.equal(fieldsOf(await http.api("POST", "/admin/api/chats/resolve", { numbers: tooMany })).numbers.code, "too_many_items");
+    assert.equal(fieldsOf(await http.api("POST", "/admin/api/chats/resolve", { numbers: [1] })).numbers.code, "invalid_type");
+    assert.deepEqual(await auditRows(), [], "a refused request writes nothing");
   });
 });
 

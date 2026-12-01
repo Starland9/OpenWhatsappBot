@@ -5,8 +5,10 @@
  *
  *  - record() stores a private chat once and writes `lastSeenAt` at most once per hour per JID;
  *  - listDestinations() / assertDestinations(): private rows not in BannedChat, group rows not
- *    left, de-duplicated by `pnJid || jid`; a typed number, status@broadcast, a left group and
- *    a banned chat are refused with `invalid_destination`;
+ *    left, de-duplicated by `pnJid || jid`; a JID never written through record() or addPrivate()
+ *    (in particular a typed number), status@broadcast, a left group and a banned chat are refused
+ *    with `invalid_destination`;
+ *  - addPrivate() / isBanned(): the CHAT-4 write and the banned-chat test of the panel;
  *  - markLeft / clearLeft / refreshGroups; pruneSilent; seedIfEmpty; list() for CHAT-1.
  */
 
@@ -199,11 +201,11 @@ describe("destinations", () => {
     assert.deepEqual(await knownChats.assertDestinations([]), []);
   });
 
-  test("assertDestinations refuses a number typed by hand, status@broadcast, a left group and a banned chat (FR-046)", async () => {
+  test("assertDestinations refuses a JID never recorded, status@broadcast, a left group and a banned chat (FR-046)", async () => {
     await fill();
     await db.BannedChat.create({ jid: PN_B });
     const cases = {
-      "a number typed by hand": ["237699999999@s.whatsapp.net"],
+      "a number never resolved through CHAT-4": ["237699999999@s.whatsapp.net"],
       "a bare number": ["237699999999"],
       "status@broadcast": ["status@broadcast"],
       "a group never seen": [G3],
@@ -229,6 +231,40 @@ describe("destinations", () => {
       assert.doesNotMatch(err.message, /12345/);
       return true;
     });
+  });
+});
+
+describe("addPrivate() and isBanned() (CHAT-4)", () => {
+  test("addPrivate writes a private row, keeps the phone-number form and one row per person", async () => {
+    assert.deepEqual(await knownChats.addPrivate(LID_A, { pnJid: PN_A, now: T0 }), { jid: LID_A, kind: "private", pnJid: PN_A, name: null });
+    const stored = await row(LID_A);
+    assert.deepEqual([stored.kind, stored.pnJid, stored.leftAt], ["private", PN_A, null]);
+
+    const again = await knownChats.addPrivate(PN_A, { pnJid: PN_A, name: "Alice", now: T0 + DAY });
+    assert.equal(again.jid, LID_A, "the row found by its phone number is kept");
+    assert.equal(await db.KnownChat.count(), 1);
+    assert.deepEqual(new Date((await row(LID_A)).lastSeenAt), new Date(T0 + DAY));
+    assert.equal((await row(LID_A)).name, "Alice", "a missing name is filled");
+
+    await assert.rejects(knownChats.addPrivate("120363000000000001@g.us"), { code: "invalid_destination" });
+    await assert.rejects(knownChats.addPrivate("nope"), { code: "invalid_destination" });
+  });
+
+  test("a row added through addPrivate is a valid destination", async () => {
+    await knownChats.addPrivate(PN_B, { now: T0 });
+    assert.deepEqual(await knownChats.assertDestinations([PN_B]), [PN_B]);
+    assert.deepEqual((await knownChats.listDestinations()).map((item) => item.jid), [PN_B]);
+  });
+
+  test("isBanned sees the JID, its phone-number form and the LID row that carries that number", async () => {
+    await chat(LID_A, "private", { pnJid: PN_A });
+    assert.equal(await knownChats.isBanned(PN_A, PN_A), false);
+    await db.BannedChat.create({ jid: PN_A });
+    assert.equal(await knownChats.isBanned(PN_A, PN_A), true, "the phone number itself");
+    await db.BannedChat.destroy({ where: {} });
+    await db.BannedChat.create({ jid: LID_A });
+    assert.equal(await knownChats.isBanned(PN_A, PN_A), true, "the LID row that carries the number");
+    assert.equal(await knownChats.isBanned(PN_B, null), false);
   });
 });
 

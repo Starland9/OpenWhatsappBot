@@ -271,7 +271,7 @@ describe("BC-3 create", () => {
     assert.equal(ok.json.broadcast.targetCount, 2);
   });
 
-  test("unknown_target with the indices (no values): a number typed by hand, a left group, a disabled chat", async () => {
+  test("unknown_target with the indices (no values): a number never resolved through CHAT-4, a left group, a disabled chat", async () => {
     const [known] = await chats(1);
     const [left] = await chats(1, { start: 2000, kind: "group" });
     await db.KnownChat.update({ leftAt: new Date() }, { where: { jid: left } });
@@ -283,6 +283,23 @@ describe("BC-3 create", () => {
     assert.deepEqual(fieldsOf(answer).targets, { code: "unknown_target", params: { indices: [1, 2, 3] } });
     assert.ok(!answer.text.includes(typed), "the submitted value is never echoed");
     assert.equal(await db.Broadcast.count(), 0);
+  });
+
+  test("CHAT-4 then BC-3: a number resolved from the panel is a destination, one WhatsApp does not know is not", async () => {
+    const known = "237650000012@s.whatsapp.net";
+    sock.onWhatsApp = async (...jids) => jids.flat().map((jid) => ({ jid, exists: jid === known }));
+    const resolved = await client.api("POST", "/admin/api/chats/resolve", { numbers: ["+237 6 50 00 00 12", "+237 6 50 00 00 13"] });
+    assert.equal(resolved.status, 200, resolved.text);
+    assert.deepEqual(resolved.json.items.map((item) => item.jid), [known]);
+    assert.deepEqual(resolved.json.refused, [{ index: 1, code: "not_found" }]);
+
+    const ok = await create(once([known]));
+    assert.equal(ok.status, 201, ok.text);
+    assert.equal(ok.json.broadcast.targetCount, 1);
+
+    const unknown = await create(once(["237650000013@s.whatsapp.net"]));
+    assert.equal(unknown.status, 422);
+    assert.deepEqual(fieldsOf(unknown).targets, { code: "unknown_target", params: { indices: [0] } });
   });
 
   test("too_many_items over 200 targets; exactly 200 is accepted", async () => {

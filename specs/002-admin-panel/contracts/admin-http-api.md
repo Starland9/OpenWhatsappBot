@@ -228,6 +228,7 @@ The QR image (PAIR-2) additionally sets its own `Content-Security-Policy: defaul
 | `group.update`, `group.guard`, `group.mute`, `group.delete` | GRP-4, GRD-1, GRD-2, GRP-6 | group JID |
 | `group.filter`, `group.role`, `group.warnings` | GRP-8 to GRP-10; GRP-13; GRP-15, GRP-16 | group JID plus item |
 | `chat.enable` | CHAT-3 | chat JID |
+| `chat.add` | CHAT-4 | `numbers`; detail `{ added, refused }` (counts only) |
 | `economy.adjust` | DATA-3 | `<group>:<user>`; detail `{ mode, delta, balance, reason }` |
 | `data.delete` | DATA-2 | `<kind>:<id>` |
 | `broadcast.create`, `broadcast.update`, `broadcast.pause`, `broadcast.resume`, `broadcast.cancel`, `broadcast.delete` | BC-3, BC-5, BC-6, BC-7, BC-8, BC-9 | broadcast id |
@@ -386,10 +387,12 @@ All routes: `:jid` is a group JID. Data lives in the existing tables; every writ
 | CHAT-1 | `GET /admin/api/chats?kind&q&page&pageSize&selectable` | session | no | | none | FR-046, FR-047 |
 | CHAT-2 | `GET /admin/api/chats/disabled` | session | no | | none | FR-033, US6 |
 | CHAT-3 | `DELETE /admin/api/chats/disabled/:jid` | session | yes | | `chat.enable` | FR-033 |
+| CHAT-4 | `POST /admin/api/chats/resolve` | session | yes | | `chat.add` | FR-046 |
 
-- **CHAT-1**: the known-chat picker backed by `KnownChat`. `kind` is `private` or `group` (default both); `selectable=1` keeps only valid broadcast destinations (private chats that wrote to the bot and are not disabled, groups with `leftAt` null). `200 { items: [{ jid, kind, name, lastSeenAt, selectable }], page, pageSize, total }`. A number can never be typed in: this list is the only source of destinations (FR-046).
+- **CHAT-1**: the known-chat picker backed by `KnownChat`. `kind` is `private` or `group` (default both); `selectable=1` keeps only valid broadcast destinations (private chats that wrote to the bot or were added through CHAT-4, not disabled, groups with `leftAt` null). `200 { items: [{ jid, kind, name, lastSeenAt, selectable }], page, pageSize, total }`. A JID that is not a `KnownChat` row is never a destination: a number typed by hand goes through CHAT-4 first (FR-046).
 - **CHAT-2**: `200 { items: [{ jid, kind, name, since }] }` (every `BannedChat` row; groups are disabled through GRP-4).
 - **CHAT-3**: removes the `BannedChat` row and invalidates `banned_chats`. `200 { enabled: true }`. `404` when not disabled.
+- **CHAT-4**: body `{ numbers: [string] }`, 1 to 200 entries, each 1 to 40 characters with the country code (`parsePhoneNumber`: spaces, `+`, `-`, `.`, parentheses and a leading `00` are accepted; a pasted JID is read as its number). One `onWhatsApp` call for the whole batch; every number WhatsApp knows becomes a `KnownChat` private row (a LID row when the account is addressed by LID, with the typed number as `pnJid`) and is then an ordinary destination for BC-2/BC-3. `200 { items: [{ index, jid, kind, pnJid, name }], refused: [{ index, code }] }` where `code` is `invalid_format`, `duplicate` (same number twice in the request), `own_number`, `not_found` (WhatsApp does not know it) or `chat_disabled` (the chat is in `BannedChat`); nothing is written for a refused entry. `409 not_connected` when the bot has no socket, `502 whatsapp_error` when the call fails or times out. Sends nothing by itself.
 
 ### 2.10 Data management
 
@@ -612,7 +615,7 @@ Every requirement that touches the panel, with the route(s) or rule that satisfi
 | FR-043 | DATA-1 (`economy`), DATA-3 |
 | FR-044 | DATA-1, DATA-2 for keywords, sticker commands, afk, tasks, ideas, quotes |
 | FR-045 | engine: shared stores; DATA-2 invalidations |
-| FR-046 | CHAT-1, BC-3 `unknown_target` |
+| FR-046 | CHAT-1, CHAT-4, BC-3 `unknown_target` |
 | FR-047 | UP-1, BC-2, BC-3 (`text`, `uploadId`, `confirmTargets`) |
 | FR-048 | BC-3 `spacingMs`, BC-8, BC-10, EVT-1 `job`; no retry, new broadcast to the failed destinations: BC-10 + BC-3 (U14) |
 | FR-049 | BC-3 `runAt`; engine: persisted runs, at most once, 1 h expiry |

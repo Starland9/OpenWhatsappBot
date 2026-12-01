@@ -28,7 +28,7 @@ A web interface to run the bot without editing files or typing commands. **It is
 | Commands | Turn a command off everywhere or in one group |
 | Groups | Welcome and goodbye, filters, anti-link, anti-bot, mute (the bot must be admin of the group) |
 | Data | Reminders, economy, keywords, stickers, AFK, tasks |
-| Broadcasts | One-time and recurring messages to groups and chats, at most once per destination, spaced out |
+| Broadcasts | One-time and recurring messages to groups and chats, at most once per destination, spaced out; a phone number typed in the picker is checked on WhatsApp first and can reach someone who never wrote to the bot |
 | Backup | Encrypted export and verified restore |
 | Maintenance | Update the bot (with automatic rollback), update yt-dlp, storage |
 | API | Switch the messaging API on or off, create keys with their rights, recipients and limits, browse the send history, try every format, download the OpenAPI description (see [API](#api)) |

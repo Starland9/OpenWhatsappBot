@@ -386,7 +386,7 @@ Le propriétaire reçoit sur WhatsApp un message du bot quand quelque chose dema
 
 #### Diffusion
 
-- **FR-046**: Les destinations d'une diffusion MUST se limiter aux groupes dont le bot est membre et aux discussions privées qui ont déjà écrit au bot ; la saisie d'un numéro arbitraire MUST être impossible.
+- **FR-046**: Les destinations d'une diffusion MUST se limiter aux groupes dont le bot est membre et aux discussions privées connues du bot ; un numéro saisi à la main MUST être vérifié auprès de WhatsApp (existence, chat non désactivé) avant de devenir une destination, et un numéro inconnu de WhatsApp MUST être refusé.
 - **FR-047**: Une diffusion MUST contenir un texte et, au plus, une image ou un document dans la limite de taille des médias du bot ; le panel MUST montrer un aperçu et demander une confirmation indiquant le nombre de destinations.
 - **FR-048**: Les envois MUST être espacés d'au moins 5 secondes par défaut (réglable, jamais moins de 2 secondes), avec au plus 200 destinations par diffusion ; le panel MUST afficher la progression en direct, permettre l'annulation et produire un rapport par destination (envoyé, échec, annulé).
 - **FR-049**: Une diffusion MUST pouvoir être programmée ; diffusions programmées et en cours MUST survivre à un redémarrage, chaque destination recevant le message au plus une fois ; une diffusion en retard de plus d'une heure MUST être marquée « expirée » sans être envoyée.

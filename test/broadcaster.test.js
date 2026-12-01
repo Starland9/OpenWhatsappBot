@@ -1702,3 +1702,123 @@ describe("addressing at send time", () => {
     assert.deepEqual(Object.values(await statusOf(runId)), ["sent"]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Diagnostic of a refusal: WhatsApp caps the new chats an account may start (quota per cycle) and can lock reach-out
+// for a while. After a 463 the engine reads that standing (two read-only queries, at most one pass every 10 minutes)
+// and writes the numbers in the log, never a chat, a number or a text.
+// ---------------------------------------------------------------------------
+
+describe("account standing after a refusal", () => {
+  const logger = require("../lib/utils/logger");
+  let lines;
+  let previousLevel;
+
+  beforeEach(() => {
+    lines = [];
+    previousLevel = logger.getLevel();
+    logger.setOutput((text) => lines.push(String(text).replace(/\x1B\[[0-9;]*m/g, ""))); // without the colours
+    logger.setLevel("warn"); // `silent` in tests
+  });
+  afterEach(() => {
+    logger.setLevel(previousLevel);
+    logger.setOutput();
+  });
+
+  const nackOf = (target, code = "463") => ({
+    key: { remoteJid: target.chatJid, fromMe: true, id: target.messageId },
+    update: { status: 0, messageStubParameters: [code] },
+  });
+
+  /** `count` sent targets, a socket answering the two read-only queries (counted) */
+  async function sentRun(count, { options, standing = {} } = {}) {
+    const targets = await chats(count);
+    const { engine, sock } = newEngine({ options });
+    const calls = { timelock: 0, cap: 0 };
+    sock.fetchAccountReachoutTimelock = standing.timelock || (async () => {
+      calls.timelock += 1;
+      return { isActive: true, timeEnforcementEnds: new Date(Date.UTC(2026, 11, 10, 8, 0, 0)), enforcementType: "DEFAULT" };
+    });
+    sock.fetchNewChatMessageCap = standing.cap || (async () => {
+      calls.cap += 1;
+      return { total_quota: 5, used_quota: 5, capping_status: "ACTIVE", cycle_end_timestamp: "1781000000", nested: { secret: 1 }, long: "x".repeat(100) };
+    });
+    const { runId } = await engine.createOnce({ text: "x", targets, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: count + 1, stepMs: 2000 });
+    return { engine, sock, runId, calls, rows: await targetsOf(runId) };
+  }
+
+  const logged = () => lines.join("\n");
+
+  test("a 463 reads the quota of new chats and the reach-out lock once, and logs plain numbers only", async () => {
+    const { engine, calls, rows } = await sentRun(1);
+    assert.equal(await engine.handleReceipts([nackOf(rows[0])]), 1);
+    assert.deepEqual(calls, { timelock: 1, cap: 1 });
+
+    const text = logged();
+    assert.match(text, /used_quota\W+5\b/);
+    assert.match(text, /total_quota\W+5\b/);
+    assert.match(text, /isActive\W+true/);
+    assert.match(text, /2026-12-10/);
+    assert.ok(!/nested|secret|x{50}/.test(text), "nothing but short numbers and strings is copied");
+    assert.ok(!text.includes(rows[0].chatJid) && !text.includes("1000@"), "no chat in the log");
+  });
+
+  test("the refusal line says whether the message went to a LID or to the phone number", async () => {
+    const targets = await chats(2);
+    const { engine, sock } = newEngine();
+    sock.fetchAccountReachoutTimelock = async () => ({ isActive: false });
+    sock.fetchNewChatMessageCap = async () => ({});
+    sock.signalRepository.lidMapping.getLIDForPN = async (pn) => (pn === targets[0] ? "777@lid" : null);
+    const { runId } = await engine.createOnce({ text: "x", targets, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: 3, stepMs: 2000 });
+    const rows = await targetsOf(runId);
+
+    await engine.handleReceipts([nackOf(rows[0], "479")]);
+    await engine.handleReceipts([nackOf(rows[1], "479")]);
+    const refusals = lines.filter((line) => /refused by WhatsApp/.test(line));
+    assert.equal(refusals.length, 2);
+    assert.match(refusals[0], /addressing\W+lid/);
+    assert.match(refusals[1], /addressing\W+phone/);
+  });
+
+  test("one pass per 10 minutes: a second 463 inside the window reads nothing, one after it does", async () => {
+    const { engine, calls, rows } = await sentRun(3);
+    await engine.handleReceipts([nackOf(rows[0])]);
+    await engine.handleReceipts([nackOf(rows[1])]);
+    assert.deepEqual(calls, { timelock: 1, cap: 1 });
+
+    clock.set(clock.now() + 10 * 60 * 1000 + 1);
+    await engine.handleReceipts([nackOf(rows[2])]);
+    assert.deepEqual(calls, { timelock: 2, cap: 2 });
+  });
+
+  test("another code or no code reads nothing", async () => {
+    const { engine, calls, rows } = await sentRun(2);
+    await engine.handleReceipts([nackOf(rows[0], "479")]);
+    await engine.handleReceipts([{ key: { remoteJid: rows[1].chatJid, fromMe: true, id: rows[1].messageId }, update: { status: 0 } }]);
+    assert.deepEqual(calls, { timelock: 0, cap: 0 });
+  });
+
+  test("a query that fails or never answers changes nothing: the target is failed, the engine goes on", async () => {
+    const { engine, rows } = await sentRun(2, {
+      options: { standingMs: 20 },
+      standing: { timelock: async () => { throw new Error("mex failed"); }, cap: () => new Promise(() => {}) },
+    });
+    assert.equal(await engine.handleReceipts([nackOf(rows[0])]), 1);
+    assert.equal(await engine.handleReceipts([nackOf(rows[1], "479")]), 1);
+    const states = await db.BroadcastTarget.findAll({ where: { id: rows.map((r) => r.id) }, raw: true });
+    assert.deepEqual(states.map((s) => s.errorCode), ["whatsapp_rejected", "whatsapp_rejected"]);
+  });
+
+  test("a socket without the two queries is left alone", async () => {
+    const targets = await chats(1);
+    const { engine, sock } = newEngine();
+    delete sock.fetchAccountReachoutTimelock;
+    delete sock.fetchNewChatMessageCap;
+    const { runId } = await engine.createOnce({ text: "x", targets, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: 2, stepMs: 2000 });
+    const [row] = await targetsOf(runId);
+    assert.equal(await engine.handleReceipts([nackOf(row)]), 1);
+  });
+});

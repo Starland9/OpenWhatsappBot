@@ -1606,6 +1606,18 @@ describe("negative acks of the server", () => {
     assert.equal(other.listenerCount("messages.update"), 0);
   });
 
+  test("a refusal is matched by message id whatever address the message went to (the LID of a contact)", async () => {
+    const targets = await chats(1);
+    const { engine, sock } = newEngine();
+    sock.signalRepository.lidMapping.getLIDForPN = async () => "777@lid";
+    const { runId } = await engine.createOnce({ text: "x", targets, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: 2, stepMs: 2000 });
+    const [target] = await targetsOf(runId);
+    assert.equal(sock.sent[0].jid, "777@lid");
+    assert.equal(await engine.handleReceipts([{ key: { remoteJid: "777@lid", fromMe: true, id: target.messageId }, update: { status: 0 } }]), 1);
+    assert.deepEqual(Object.values(await statusOf(runId)), ["failed/whatsapp_rejected"]);
+  });
+
   test("subscribers are told: a `target` event carries the new counters", async () => {
     const { engine, runId } = await sentRun(1);
     const events = [];
@@ -1617,5 +1629,76 @@ describe("negative acks of the server", () => {
     assert.equal(event.status, "failed");
     assert.equal(event.sent, 0);
     assert.equal(event.failed, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Addressing: a phone-number chat is written to at the contact's LID when WhatsApp knows it. A send addressed to the
+// phone number of an account migrated to LIDs is refused by the server (error ack 463, no privacy token), the same
+// send addressed to the LID is delivered (the way OpenWA's `toDeliverableJid` does it).
+// ---------------------------------------------------------------------------
+
+describe("addressing at send time", () => {
+  /** A one-shot broadcast to `targets`, driven until everything is settled; the lookup is `lookup(pn)` */
+  async function sendWith(lookup, { targets, options } = {}) {
+    const list = targets || (await chats(1));
+    const { engine, sock } = newEngine({ options });
+    const calls = [];
+    sock.signalRepository.lidMapping.getLIDForPN = async (pn) => {
+      calls.push(pn);
+      return lookup(pn);
+    };
+    const { runId } = await engine.createOnce({ text: "x", targets: list, spacingMs: 2000 }, { now: clock.now() });
+    await drive(engine, { steps: list.length + 1, stepMs: 2000 });
+    return { engine, sock, runId, calls, targets: list };
+  }
+
+  test("a phone-number chat with a known LID is written to at that LID; the report keeps the stored chat", async () => {
+    const { sock, runId, calls, targets } = await sendWith(async () => "777@lid");
+    assert.deepEqual(calls, targets);
+    assert.deepEqual(sentJids(sock), ["777@lid"]);
+    assert.deepEqual(await statusOf(runId), { [targets[0]]: "sent" });
+  });
+
+  test("a device suffix of the answer is dropped: the chat is `<user>@lid`", async () => {
+    const { sock } = await sendWith(async () => "777:12@lid");
+    assert.deepEqual(sentJids(sock), ["777@lid"]);
+  });
+
+  test("no LID known, an answer that is not a LID, or an error: the phone number is kept and the message goes out once", async () => {
+    const targets = await chats(1);
+    for (const lookup of [async () => null, async () => undefined, async () => "999@s.whatsapp.net", async () => { throw new Error("usync failed"); }]) {
+      await db.BroadcastTarget.destroy({ where: {} });
+      await db.BroadcastRun.destroy({ where: {} });
+      await db.Broadcast.destroy({ where: {} });
+      const { engine, sock } = await sendWith(lookup, { targets });
+      engine.stop();
+      assert.deepEqual(sentJids(sock), targets);
+    }
+  });
+
+  test("a lookup that never answers does not hold the send: the phone number goes out after the lookup budget", async () => {
+    const { sock, targets } = await sendWith(() => new Promise(() => {}), { options: { lidLookupMs: 20 } });
+    assert.deepEqual(sentJids(sock), targets);
+  });
+
+  test("a group, a LID chat and a socket without mapping are sent as they are, without a lookup", async () => {
+    const groups = await chats(1, { start: 5000, kind: "group" });
+    const lids = ["888@lid"];
+    await db.KnownChat.bulkCreate([{ jid: lids[0], kind: "private", pnJid: null, name: "lid chat", firstSeenAt: new Date(T0), lastSeenAt: new Date(T0) }]);
+    const { sock, calls } = await sendWith(async () => "777@lid", { targets: [...groups, ...lids] });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(sentJids(sock), [...groups, ...lids]);
+
+    await db.BroadcastTarget.destroy({ where: {} });
+    await db.BroadcastRun.destroy({ where: {} });
+    await db.Broadcast.destroy({ where: {} });
+    const [pn] = await chats(1, { start: 6000 });
+    const bare = newEngine();
+    delete bare.sock.signalRepository;
+    const { runId } = await bare.engine.createOnce({ text: "x", targets: [pn], spacingMs: 2000 }, { now: clock.now() });
+    await drive(bare.engine, { steps: 2, stepMs: 2000 });
+    assert.deepEqual(sentJids(bare.sock), [pn]);
+    assert.deepEqual(Object.values(await statusOf(runId)), ["sent"]);
   });
 });
